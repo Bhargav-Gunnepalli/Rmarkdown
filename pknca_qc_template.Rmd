@@ -1,0 +1,280 @@
+---
+title: "Noncompartmental Pharmacokinetic Analysis with Terminal Phase QC"
+author: "Your Name"
+date: !expr Sys.Date()
+output:
+  html_document:
+    toc: true
+    toc_depth: 3
+  word_document: default
+---
+
+# 1. Introduction
+
+This analysis performs noncompartmental pharmacokinetic (NCA) evaluation using the `PKNCA` package in R. The objective is to estimate standard PK parameters and ensure reliability of terminal phase–dependent parameters through predefined quality control (QC) criteria.
+
+---
+
+# 2. Methods
+
+## 2.1 Terminal Phase Estimation
+
+The terminal elimination phase was identified using log-linear regression. Parameters derived from the terminal phase include:
+
+* Lambda z (λz)
+* Half-life
+* AUC∞ (observed and predicted)
+* Clearance (CL)
+* Volume of distribution (Vz)
+
+---
+
+## 2.2 Reliability Criteria
+
+Terminal phase reliability was evaluated using the following criteria:
+
+* AUC extrapolated (%) ≤ 20%
+* Span ratio ≥ 2
+* Number of points used for λz ≥ 3
+* Adjusted R² ≥ 0.9
+
+If any criterion fails, terminal phase–dependent parameters are excluded from reporting.
+
+---
+
+# 3. Setup
+
+```{r setup, message=FALSE, warning=FALSE}
+library(PKNCA)
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(scales)
+```
+
+---
+
+# 4. Inputs
+
+```{r inputs}
+file_path <- "IV-single dose data-T0.csv"
+
+conc_units <- "ng/mL"
+time_units <- "hr"
+dose_units <- "mg"
+
+route_type <- "intravascular"
+
+qc_limits <- list(
+  aucpext = 20,
+  span = 2,
+  n_points = 3,
+  rsq = 0.9
+)
+```
+
+---
+
+# 5. Data Preparation
+
+```{r data-prep}
+pkdata <- read.csv(file_path, check.names = FALSE)
+
+pkdata <- pkdata %>%
+  rename(
+    subject = `Subject`,
+    time = `Time [hr]`,
+    conc = `Conc [ng/mL]`,
+    dose = `Dose [mg]`
+  ) %>%
+  mutate(
+    time = as.numeric(time),
+    conc = as.numeric(conc),
+    dose = as.numeric(dose)
+  )
+
+head(pkdata)
+```
+
+---
+
+# 6. Create PKNCA Objects
+
+```{r pknca-objects}
+conc_obj <- PKNCAconc(
+  pkdata,
+  conc ~ time | subject,
+  conc.units = conc_units,
+  time.units = time_units
+)
+
+dose_obj <- pkdata %>%
+  distinct(subject, dose) %>%
+  mutate(time = 0, route = route_type) %>%
+  PKNCAdose(dose ~ time | subject, dose.units = dose_units)
+```
+
+---
+
+# 7. Define Intervals
+
+```{r intervals}
+intervals <- data.frame(
+  start = 0,
+  end = Inf,
+  c0 = TRUE,
+  cl.obs = TRUE,
+  vz.obs = TRUE,
+  half.life = TRUE,
+  auclast = TRUE,
+  aucinf.obs = TRUE,
+  aucinf.pred = TRUE,
+  aucpext.obs = TRUE,
+  span.ratio = TRUE,
+  lambda.z.n.points = TRUE,
+  adj.r.squared = TRUE,
+  clast.obs = TRUE,
+  mrt.obs = TRUE,
+  vss.obs = TRUE
+)
+```
+
+---
+
+# 8. Run NCA
+
+```{r run-nca}
+data_obj <- PKNCAdata(
+  conc_obj,
+  dose_obj,
+  intervals = intervals,
+  impute = "start_conc0"
+)
+
+results <- pk.nca(data_obj)
+```
+
+---
+
+# 9. Apply Terminal Phase QC Exclusion
+
+```{r exclusion}
+exclude_terminal_qc <- function(df, obj) {
+
+  df2 <- df %>%
+    group_by(subject, start, end) %>%
+    mutate(
+      fail = any(
+        (PPTESTCD == "aucpext.obs" & !is.na(PPORRES) & PPORRES > qc_limits$aucpext) |
+        (PPTESTCD == "span.ratio" & !is.na(PPORRES) & PPORRES < qc_limits$span) |
+        (PPTESTCD == "lambda.z.n.points" & !is.na(PPORRES) & PPORRES < qc_limits$n_points) |
+        (PPTESTCD == "adj.r.squared" & !is.na(PPORRES) & PPORRES < qc_limits$rsq),
+        na.rm = TRUE
+      )
+    ) %>%
+    ungroup()
+
+  target <- c(
+    "lambda.z",
+    "half.life",
+    "aucinf.obs",
+    "aucinf.pred",
+    "cl.obs",
+    "vz.obs"
+  )
+
+  out <- df2$PPTESTCD %in% target & df2$fail
+  out[is.na(out)] <- FALSE
+
+  return(out)
+}
+
+results <- exclude(
+  results,
+  reason = "Terminal phase failed QC",
+  FUN = exclude_terminal_qc
+)
+```
+
+---
+
+# 10. Results
+
+## 10.1 Raw Results
+
+```{r results}
+results_df <- as.data.frame(results)
+head(results_df)
+```
+
+---
+
+## 10.2 Exclusion Summary
+
+```{r exclusion-summary}
+table(results_df$exclude, useNA = "ifany")
+```
+
+---
+
+## 10.3 Final PK Table (Valid Results Only)
+
+```{r pk-table}
+pk_results <- results_df %>%
+  filter(is.na(exclude)) %>%
+  select(subject, PPTESTCD, PPORRES) %>%
+  pivot_wider(names_from = PPTESTCD, values_from = PPORRES)
+
+pk_results
+```
+
+---
+
+## 10.4 Terminal Phase Diagnostics (QC Transparency)
+
+```{r qc-table}
+qc_table <- results_df %>%
+  filter(PPTESTCD %in% c(
+    "aucpext.obs",
+    "span.ratio",
+    "lambda.z.n.points",
+    "adj.r.squared"
+  ))
+
+qc_table
+```
+
+---
+
+## 10.5 Summary Statistics
+
+```{r summary}
+summary_results <- summary(results)
+summary_results
+```
+
+---
+
+# 11. Visualization
+
+```{r plot}
+ggplot(pkdata, aes(time, conc, color = factor(subject))) +
+  geom_line() +
+  geom_point() +
+  scale_y_log10() +
+  labs(
+    title = "Individual Concentration-Time Profiles (Semi-log Scale)",
+    x = "Time (hr)",
+    y = "Concentration (ng/mL)",
+    color = "Subject"
+  ) +
+  theme_bw()
+```
+
+---
+
+# 12. Conclusion
+
+Terminal phase–dependent parameters were evaluated using predefined QC criteria. Parameters failing these criteria were excluded to ensure robustness and reliability of pharmacokinetic estimates. Diagnostic metrics were retained to support transparency and interpretability of exclusion decisions.
+
+---

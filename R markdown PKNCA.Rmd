@@ -1,0 +1,231 @@
+---
+title: "NCA Report Template"
+author: "Bhargav Gunnepalli"
+date: "`r Sys.Date()`"
+output:
+  pdf_document: default
+  html_document: default
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+library(PKNCA)
+library(dplyr)
+library(ggplot2)
+library(tidyr)
+library(scales)
+library(purrr)
+```
+
+## 1. Title Page
+
+Study Title: Non-Compartmental Analysis (NCA) Report Date of Analysis: r Sys.Date() Software: R and PKNCA (v0.12.0)
+
+## 2. Summary
+
+This report presents the results of a non-compartmental analysis (NCA) of XX drug performed using the PKNCA package in R. Key pharmacokinetic parameters including Cmax, Tmax, AUC, half-life, and clearance were estimated.
+
+## 3. Objectives of the Analysis
+
+-   Estimation of key pharmacokinetic parameters using NCA
+-   Understanding exposure metrics (AUC, Cmax, Tmax)
+-   Evaluation of terminal elimination phase
+-   Support for dose selection or BA/BE assessment (if applicable)
+
+## 4. Study Design
+
+-   Route of administration: [IV/PO/SC]
+-   Dose level(s): [Specify dose]
+-   Number of subjects: [Specify]
+-   Sampling scheme: [Rich/Sparse]
+-   Study type: [Single dose / Multiple dose]
+-   Duration of study
+
+## 5. Dataset description
+
+The dataset contains the following key variables: - ID: Subject identifier\
+- TIME: Sampling time\
+- CONC: Plasma concentration\
+- DOSE: Administered dose\
+- ROUTE: Route of administration - etc,.,
+
+## 6. Data Cleaning and Preparation
+
+-   Handling of below limit of quantification (BLQ) values
+-   Treatment of missing samples
+-   Exclusion of any data points (if applicable)
+-   Any unit conversions performed
+
+## 7. NCA settings and assumptions
+
+-   AUC calculated using linear-up/log-down method
+-   Terminal elimination phase selected using best fit criteria or last timepoints
+-   Minimum of three points required for lambda-z estimation
+-   Adjusted R² used to assess terminal phase quality
+-   etc
+
+## 8. NCA code chunk
+
+```{r}
+# ------------------------------
+# 1. Import dataset
+# ------------------------------
+pkdata <- read.csv("IV-single dose data-T0.csv", check.names = FALSE)
+# View(pkdata)
+
+# ------------------------------
+# 2. Rename columns for PKNCA compatibility and convert to numeric
+# ------------------------------
+pkdata <- pkdata %>%
+  rename(
+    subject = `Subject`,
+    time = `Time [hr]`,
+    conc = `Conc [ng/mL]`,
+    dose = `Dose [mg]`
+  ) %>%
+  mutate(
+    time = as.numeric(time),
+    conc = as.numeric(conc),
+    dose = as.numeric(dose)
+  )
+
+# ------------------------------
+# 3. Estimate C0 and insert
+# ------------------------------
+estimate_c0 <- function(df) {
+  early <- df %>% arrange(time) %>% slice(1:2)  # first two points
+  c0 <- pk.calc.c0(time = early$time, conc = early$conc)
+  data.frame(
+    subject = unique(df$subject),
+    time = 0,
+    conc = c0,
+    dose = unique(df$dose)
+  )
+}
+
+c0_rows <- pkdata %>%
+  group_by(subject) %>%
+  group_split() %>%
+  purrr::map_dfr(estimate_c0)
+
+pkdata <- bind_rows(c0_rows, pkdata) %>%
+  arrange(subject, time)
+
+# ------------------------------
+# 4. Define units as character strings
+# ------------------------------
+conc_units <- "ng/mL"
+time_units <- "hr"
+dose_units <- "mg"
+
+# ------------------------------
+# 5. Create PKNCA concentration object
+# ------------------------------
+conc_obj <- PKNCAconc(pkdata, conc ~ time | subject,
+                      conc.units = conc_units,
+                      time.units = time_units)
+
+# ------------------------------
+# 6. Create dose object
+# ------------------------------
+dose_data <- pkdata %>%
+  distinct(subject, dose) %>%
+  mutate(time = 0, route = "intravascular")
+
+dose_obj <- PKNCAdose(dose_data, dose ~ time | subject,
+                      dose.units = dose_units)
+
+# ------------------------------
+# 7. Define intervals for NCA
+# ------------------------------
+intervals <- data.frame(
+  start = 0,
+  end = Inf,
+  c0 = TRUE,
+  cl.obs = TRUE,
+  vz.obs = TRUE,
+  half.life = TRUE,
+  auclast = TRUE,
+  aucinf.obs = TRUE,
+  aucinf.pred = TRUE,
+  clast.obs = TRUE,
+  mrt.obs = TRUE,
+  vss.obs = TRUE
+)
+
+# ------------------------------
+# 8. Create PKNCAdata and compute NCA
+# ------------------------------
+data_obj <- PKNCAdata(conc_obj, dose_obj, intervals = intervals,
+                      impute = "start_conc0")
+
+results <- pk.nca(data_obj)
+
+# ------------------------------
+# 9. Generate units table (automatic) and join with results
+# ------------------------------
+units_table <- pknca_units_table(concu = conc_units,
+                                 doseu = dose_units,
+                                 timeu = time_units)
+
+results_df_with_units <- left_join(results$result, units_table, by = "PPTESTCD")
+
+# ------------------------------
+# 10. Format numeric results
+# ------------------------------
+results_df_formatted <- results_df_with_units %>%
+  mutate(PPORRES = number(PPORRES, accuracy = 0.001, big.mark = ","))
+
+# ------------------------------
+# 11. Convert to wide format with units in column names
+# ------------------------------
+finalresult <- results_df_formatted %>%
+  mutate(PPTESTCD_unit = paste0(PPTESTCD, " [", PPORRESU, "]")) %>%
+  select(subject, PPTESTCD_unit, PPORRES) %>%
+  pivot_wider(names_from = PPTESTCD_unit, values_from = PPORRES)
+
+View(finalresult)
+# ------------------------------
+# 12. plot
+# ------------------------------
+p1 <- ggplot(pkdata, aes(time, conc, color = factor(subject))) +
+  geom_line() +
+  geom_point() +
+  scale_y_log10() +
+  labs(
+    title = "Individual Concentration-Time (Semi-log)",
+    x = "Time (hr)",
+    y = "Concentration (ng/mL)",
+    color = "Subject"
+  ) +
+  theme_bw()
+
+p1
+# ------------------------------
+# 13. Optional: view summary statistics with units
+# ------------------------------
+summary(results)
+
+```
+
+## NCA Results Table
+
+```{r echo=FALSE}
+knitr::kable(finalresult)
+```
+
+When you click the **Knit** button a document will be generated that includes both content as well as the output of any embedded R code chunks within the document. You can embed an R code chunk like this:
+
+```{r cars}
+summary(cars)
+```
+
+## Including Plots
+
+You can also embed plots, for example:
+
+```{r pressure, echo=FALSE}
+plot(pressure)
+```
+
+Note that the `echo = FALSE` parameter was added to the code chunk to prevent printing of the R code that generated the plot.

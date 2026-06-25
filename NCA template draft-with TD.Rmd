@@ -1,0 +1,279 @@
+---
+title: "NCA Report Template"
+author: "Bhargav Gunnepalli"
+date: "`r Sys.Date()`"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+	echo = TRUE,
+	message = FALSE,
+	warning = FALSE
+)
+```
+
+## 1. Title Page
+
+**Study Title:** Non-Compartmental Analysis (NCA)
+
+**Report Date of Analysis:** `r Sys.Date()`
+
+**Software:** R and PKNCA (v0.12.0)
+
+## 2. Summary
+
+This report presents the results of a non-compartmental analysis (NCA) of XX drug performed using the PKNCA package in R. Key pharmacokinetic parameters including Cmax, Tmax, AUC, half-life, and clearance were estimated.
+
+## 3. Objectives of the Analysis
+
+-   Estimation of key pharmacokinetic parameters using NCA
+-   Understanding exposure metrics (AUC, Cmax, Tmax)
+-   Evaluation of terminal elimination phase
+-   Support for dose selection or BA/BE assessment (if applicable)
+
+## 4. Study Design
+
+-   Route of administration: [IV/PO/SC]
+-   Dose level(s): [Specify dose]
+-   Number of subjects: [Specify]
+-   Sampling scheme: [Rich/Sparse]
+-   Study type: [Single dose / Multiple dose]
+-   Duration of study
+
+## 5. Dataset description
+
+The data set contains the following key variables: - ID: Subject identifier\
+- TIME: Sampling time\
+- CONC: Plasma concentration\
+- DOSE: Administered dose\
+- ROUTE: Route of administration - etc,.,
+
+## 6. Data Cleaning and Preparation
+
+-   Handling of below limit of quantification (BLQ) values
+-   Treatment of missing samples
+-   Exclusion of any data points (if applicable)
+-   Any unit conversions performed
+
+## 7. NCA settings and assumptions
+
+-   AUC calculated using linear-up/log-down method
+-   Terminal elimination phase selected using best fit criteria or selected timepoints
+-   Minimum of three points required for lambda-z estimation
+-   Adjusted R² used to assess terminal phase quality
+-   etc \## 8. Raw data
+
+```{r echo=FALSE}
+pkdata <- read.csv("IV-single dose data-T0.csv", check.names = FALSE)
+knitr::kable(pkdata)
+```
+
+## 9. NCA code chunk
+
+```{r}
+library(dplyr)
+library(PKNCA)
+library(tidyr)
+library(scales)
+library(purrr)
+library(ggplot2)
+source("Terminal diagnostics script.R")
+# ------------------------------
+# 1. Import dataset
+# ------------------------------
+pkdata <- read.csv("IV-single dose data-T0.csv", check.names = FALSE)
+#View(pkdata)
+# ------------------------------
+# 2. Rename columns for PKNCA compatibility and convert to numeric
+# ------------------------------
+pkdata <- pkdata %>%
+  rename(
+    subject = `Subject`,
+    time = `Time [hr]`,
+    conc = `Conc [ng/mL]`,
+    dose = `Dose [mg]`
+  ) %>%
+  mutate(
+    time = as.numeric(time),
+    conc = as.numeric(conc),
+    dose = as.numeric(dose)
+  )
+# ------------------------------
+# 3. Define units as character strings
+# ------------------------------
+conc_units <- "ng/mL"
+time_units <- "hr"
+dose_units <- "mg"
+
+# ------------------------------
+# 4. Create PKNCA concentration object
+# ------------------------------
+conc_obj <- PKNCAconc(pkdata, conc ~ time | subject,
+                      conc.units = conc_units,
+                      time.units = time_units)
+
+# ------------------------------
+# 5. Create dose object
+# ------------------------------
+dose_data <- pkdata %>%
+  distinct(subject, dose) %>%
+  mutate(time = 0, route = "intravascular")
+
+dose_obj <- PKNCAdose(dose_data, dose ~ time | subject,
+                      dose.units = dose_units)
+
+# ------------------------------
+# 6. Define intervals for NCA
+# ------------------------------
+intervals <- data.frame(
+  start = 0,
+  end = Inf,
+  c0 = TRUE,
+  cl.obs = TRUE,
+  vz.obs = TRUE,
+  half.life = TRUE,
+  auclast = TRUE,
+  aucinf.obs = TRUE,
+  aucinf.pred = TRUE,
+  clast.obs = TRUE,
+  mrt.obs = TRUE,
+  vss.obs = TRUE,
+  terminal_auc_reliable = TRUE,
+  span_reliable = TRUE,
+  lambda_points_reliable = TRUE,
+  rsq_reliable = TRUE,
+  terminal_duration = TRUE,
+  duration_reliable = TRUE,
+  terminal_phase_reliable = TRUE
+)
+
+# ------------------------------
+# 7. Create PKNCAdata and compute NCA
+# ------------------------------
+data_obj <- PKNCAdata(conc_obj, dose_obj, intervals = intervals,
+                      impute = "start_conc0")
+
+results <- pk.nca(data_obj)
+View(results)
+# ------------------------------
+# 8. Generate units table (automatic) and join with results
+# ------------------------------
+units_table <- pknca_units_table(concu = conc_units,
+                                 doseu = dose_units,
+                                 timeu = time_units)
+
+results_df_with_units <- left_join(results$result, units_table, by = "PPTESTCD")
+
+# ------------------------------
+# 9. Format numeric results
+# ------------------------------
+results_df_formatted <- results_df_with_units %>%
+  mutate(PPORRES = number(PPORRES, accuracy = 0.001, big.mark = ","))
+View(results_df_formatted)
+
+# Remove diagnostic parameters from main PK table
+
+pk_only_results <- results_df_formatted %>%
+  filter(!PPTESTCD %in% c(
+
+    # reliability flags
+    "terminal_auc_reliable",
+    "span_reliable",
+    "lambda_points_reliable",
+    "rsq_reliable",
+    "duration_reliable",
+    "terminal_phase_reliable",
+
+    # base diagnostic metrics
+    "aucpext.obs",
+    "span.ratio",
+    "lambda.z.n.points",
+    "adj.r.squared",
+    "terminal_duration"
+
+  ))
+# ------------------------------
+# 10. Convert to wide format with units in column names
+# ------------------------------
+result_wideformat <- pk_only_results %>%
+  mutate(PPTESTCD_unit = paste0(PPTESTCD, " [", PPORRESU, "]")) %>%
+  select(subject, PPTESTCD_unit, PPORRES) %>%
+  pivot_wider(names_from = PPTESTCD_unit, values_from = PPORRES)
+
+View(result_wideformat)
+# ------------------------------
+# 11. plot
+# ------------------------------
+p1 <- ggplot(pkdata, aes(time, conc, color = factor(subject))) +
+  geom_line() +
+  geom_point() +
+  scale_y_log10() +
+  labs(
+    title = "Individual Concentration-Time (Semi-log)",
+    x = "Time (hr)",
+    y = "Concentration (ng/mL)",
+    color = "Subject"
+  ) +
+  theme_bw()
+
+p1
+
+#Individual PK Parameters Listing
+I <- as.data.frame(results$result)
+View(I)
+#numeric formatting
+listing_formatted <- I %>%
+  dplyr::mutate(
+    PPORRES = scales::number(PPORRES,
+                             accuracy = 0.001,
+                             big.mark = ","))
+View(listing_formatted)
+#Population Summary Table
+P <- as.data.frame(summary(results))
+View(P)
+
+#Terminal phase diagnostics
+
+terminal_diag <- results_df_formatted %>%
+  filter(PPTESTCD %in% c(
+
+    "aucpext.obs",
+    "span.ratio",
+    "lambda.z.n.points",
+    "adj.r.squared",
+    "terminal_duration",
+
+    # reliability flags
+    "terminal_auc_reliable",
+    "span_reliable",
+    "lambda_points_reliable",
+    "rsq_reliable",
+    "duration_reliable",
+    "terminal_phase_reliable"
+
+  ))
+
+View(terminal_diag)
+
+```
+
+## 10. NCA Results Table (wide format)
+
+```{r echo=FALSE}
+
+knitr::kable(result_wideformat)
+```
+
+## 10. NCA Results Table (listing format)
+
+```{r echo=FALSE}
+
+knitr::kable(listing_formatted)
+```
+
+## 10. Terminal phase diagnostics
+
+```{r echo=FALSE}
+
+knitr::kable(terminal_diag)
